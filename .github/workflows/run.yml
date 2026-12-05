@@ -18,11 +18,14 @@ jobs:
           pip install playwright
           playwright install chrome
 
-      - name: Create Auto-Fill & SSL-Bypass Runner
+      - name: Create Multi-Tab Runner
         run: |
           cat << 'EOF' > runner.py
           import os, re, sys, time, ssl, urllib.request, urllib.parse, urllib.error
           from playwright.sync_api import sync_playwright
+
+          # ⭐ એક જ બ્રાઉઝરમાં કેટલા ટેબ ચલાવવા છે? (2 અથવા 3 સૌથી બેસ્ટ છે)
+          NUM_TABS = 3
 
           SRV_URL = os.environ.get("SRV_URL", "").strip()
           SRV_KEY = os.environ.get("SRV_KEY", "").strip()
@@ -31,7 +34,6 @@ jobs:
               print("❌ ભૂલ: GitHub Secrets માં SRV_URL અને SRV_KEY સેટ કરેલા નથી!")
               sys.exit(1)
 
-          # જો ભૂલથી ખાલી સાઈટનું નામ લખાઈ ગયું હોય તો આપમેળે https://.../ai/save.php સુધારો
           if not SRV_URL.startswith("http://") and not SRV_URL.startswith("https://"):
               SRV_URL = "https://" + SRV_URL
           if SRV_URL.startswith("http://"):
@@ -43,24 +45,15 @@ jobs:
           srv_host = parsed_srv.netloc
           srv_base = SRV_URL[:SRV_URL.rfind("/") + 1]
 
-          # SSL સર્ટિફિકેટ એરર બાયપાસ (Accept the Risk ઓટોમેટિક)
           ssl_ctx = ssl._create_unverified_context()
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-          # 1) પહેલાં ડાયરેક્ટ સર્વર કનેક્શન ચેક કરો (URL કે Key પ્રિન્ટ કર્યા વગર)
           test_url = f"{srv_base}get_prompt.php?key={urllib.parse.quote(SRV_KEY)}&_={int(time.time())}"
           try:
               req = urllib.request.Request(test_url, headers={"User-Agent": UA})
               with urllib.request.urlopen(req, context=ssl_ctx, timeout=25) as resp:
                   body = resp.read().decode("utf-8", errors="replace")
-                  print(f"✅ સર્વર ડાયરેક્ટ ટેસ્ટ સફળ! HTTP {resp.status} | જવાબની લંબાઈ: {len(body)} અક્ષર")
-                  if '"ok":true' in body.replace(" ", ""):
-                      print("🎯 get_prompt.php માંથી Prompt બરાબર મળી રહ્યો છે!")
-                  else:
-                      print(f"⚠️ સર્વરનો જવાબ: {body[:200]}")
-          except urllib.error.HTTPError as e:
-              err_body = e.read().decode("utf-8", errors="replace")[:200]
-              print(f"❌ સર્વર HTTP ભૂલ: {e.code} {e.reason} | {err_body}")
+                  print(f"✅ સર્વર ડાયરેક્ટ ટેસ્ટ સફળ! HTTP {resp.status}")
           except Exception as e:
               print(f"❌ સર્વર કનેક્શન ભૂલ: {type(e).__name__}: {str(e).replace(srv_host, '***')}")
 
@@ -73,6 +66,9 @@ jobs:
                       "--ignore-certificate-errors",
                       "--disable-blink-features=AutomationControlled",
                       "--autoplay-policy=no-user-gesture-required",
+                      "--disable-background-timer-throttling",
+                      "--disable-backgrounding-occluded-windows",
+                      "--disable-renderer-backgrounding",
                   ],
               )
               context = browser.new_context(
@@ -80,7 +76,6 @@ jobs:
                   viewport={"width": 1280, "height": 800},
               )
 
-              # SSL કે CORS ની કોઈ પણ અડચણ ના આવે તે માટે તમારા સર્વરની રિક્વેસ્ટ Python મારફતે મોકલો
               def proxy_to_server(route):
                   request = route.request
                   if request.method == "OPTIONS":
@@ -133,56 +128,77 @@ jobs:
               srv_pattern = re.compile(rf"^https?://{re.escape(srv_host)}(?::\d+)?/.*")
               context.route(srv_pattern, proxy_to_server)
 
-              page = context.new_page()
-              print("🌐 Perchance પેજ ખૂલી રહ્યું છે...")
-              page.goto("https://perchance.org/y6cozz7yu8", timeout=60000)
+              frames = []
+              pages = []
 
-              target_frame = None
-              for _ in range(40):
-                  for frame in page.frames:
-                      try:
-                          if frame.locator("#srvUrl").count() > 0:
-                              target_frame = frame
-                              break
-                      except Exception:
-                          pass
-                  if target_frame:
-                      break
+              for t in range(NUM_TABS):
+                  pg = context.new_page()
+                  pages.append(pg)
+                  print(f"🌐 [Tab {t+1}/{NUM_TABS}] Perchance પેજ ખૂલી રહ્યું છે...")
+                  pg.goto("https://perchance.org/y6cozz7yu8", timeout=60000)
+
+                  tf = None
+                  for _ in range(40):
+                      for fr in pg.frames:
+                          try:
+                              if fr.locator("#srvUrl").count() > 0:
+                                  tf = fr
+                                  break
+                          except Exception:
+                              pass
+                      if tf:
+                          break
+                      time.sleep(1)
+
+                  if not tf:
+                      print(f"⚠️ [Tab {t+1}] ફ્રેમ ન મળી, આગળ વધીએ...")
+                      continue
+
+                  tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = true;")
+                  tf.locator("#srvUrl").fill(SRV_URL)
+                  tf.locator("#srvKey").fill(SRV_KEY)
+                  tf.evaluate("if(typeof saveSettings === 'function') saveSettings();")
+                  tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+
                   time.sleep(1)
+                  if not tf.evaluate("Boolean(window.__run)"):
+                      tf.locator("#runBtn").click()
+                  print(f"▶️ [Tab {t+1}] ચાલુ થઈ ગયું!")
+                  frames.append((t + 1, tf))
 
-              if not target_frame:
-                  print("❌ Perchance જનરેટર ફ્રેમ ન મળી!")
-                  page.screenshot(path="status.png")
+                  # બે ટેબ એક જ સેકન્ડે સર્વરને હિટ ન કરે તે માટે 8 સેકન્ડનું અંતર
+                  if t < NUM_TABS - 1:
+                      time.sleep(8)
+
+              if not frames:
+                  print("❌ એક પણ ટેબ ચાલુ ન થઈ શક્યું!")
                   sys.exit(1)
 
-              print("✅ પેજ ખૂલી ગયું! સર્વર સેટિંગ ભરાઈ રહ્યા છે...")
-              target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = true;")
-              target_frame.locator("#srvUrl").fill(SRV_URL)
-              target_frame.locator("#srvKey").fill(SRV_KEY)
-              target_frame.evaluate("if(typeof saveSettings === 'function') saveSettings();")
-              target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
-
-              time.sleep(1)
-              is_running = target_frame.evaluate("Boolean(window.__run)")
-              if not is_running:
-                  target_frame.locator("#runBtn").click()
-                  print("▶️ Start બટન દબાવ્યું!")
-
-              # 14 મિનિટ (28 x 30 સેકન્ડ) સુધી ચલાવો અને સ્ટેટસ બતાવો
+              # 14 મિનિટ સુધી બધા ટેબનું સ્ટેટસ બતાવો
               for i in range(28):
                   time.sleep(30)
-                  try:
-                      st = target_frame.locator("#stLine").inner_text()
-                      msg = target_frame.locator("#msgLine").inner_text()
-                      print(f"[{(i+1)*30}s] {st} | {msg}")
-                      if "જગ્યા ભરાઈ ગઈ" in msg:
-                          print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
-                          break
-                  except Exception as e:
-                      print(f"[{(i+1)*30}s] સ્ટેટસ વાંચવામાં ભૂલ: {e}")
+                  stop_all = False
+                  lines = []
+                  for tab_no, tf in frames:
+                      try:
+                          st = tf.locator("#stLine").inner_text()
+                          msg = tf.locator("#msgLine").inner_text()
+                          lines.append(f"  [Tab {tab_no}] {st} | {msg}")
+                          if "જગ્યા ભરાઈ ગઈ" in msg:
+                              stop_all = True
+                      except Exception as e:
+                          lines.append(f"  [Tab {tab_no}] ભૂલ: {e}")
+                  print(f"⏱️ {(i+1)*30}s:\n" + "\n".join(lines))
+                  if stop_all:
+                      print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
+                      break
 
-              target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
-              page.screenshot(path="status.png")
+              for _, tf in frames:
+                  try:
+                      tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+                  except Exception:
+                      pass
+              pages[0].screenshot(path="status.png")
               browser.close()
           EOF
 

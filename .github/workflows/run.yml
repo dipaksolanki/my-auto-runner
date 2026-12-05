@@ -1,0 +1,114 @@
+name: Perchance 24x7 Auto Runner
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: perchance-runner
+  cancel-in-progress: false
+
+jobs:
+  run-generator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Install Playwright & Real Chrome
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y xvfb
+          pip install playwright
+          playwright install chrome
+
+      - name: Create Auto-Fill & Runner Script
+        run: |
+          cat << 'EOF' > runner.py
+          import os, sys, time
+          from playwright.sync_api import sync_playwright
+
+          SRV_URL = os.environ.get("SRV_URL", "").strip()
+          SRV_KEY = os.environ.get("SRV_KEY", "").strip()
+
+          if not SRV_URL or not SRV_KEY:
+              print("❌ ભૂલ: GitHub Secrets માં SRV_URL અને SRV_KEY સેટ કરેલા નથી!")
+              sys.exit(1)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  channel="chrome",
+                  headless=False,
+                  args=[
+                      "--no-sandbox",
+                      "--disable-blink-features=AutomationControlled",
+                      "--autoplay-policy=no-user-gesture-required",
+                  ],
+              )
+              context = browser.new_context(
+                  ignore_https_errors=True,
+                  viewport={"width": 1280, "height": 800},
+              )
+              page = context.new_page()
+              print("🌐 Perchance પેજ ખૂલી રહ્યું છે...")
+              page.goto("https://perchance.org/y6cozz7yu8", timeout=60000)
+
+              target_frame = None
+              for _ in range(40):
+                  for frame in page.frames:
+                      try:
+                          if frame.locator("#srvUrl").count() > 0:
+                              target_frame = frame
+                              break
+                      except Exception:
+                          pass
+                  if target_frame:
+                      break
+                  time.sleep(1)
+
+              if not target_frame:
+                  print("❌ Perchance જનરેટર ફ્રેમ ન મળી!")
+                  page.screenshot(path="status.png")
+                  sys.exit(1)
+
+              print("✅ પેજ ખૂલી ગયું! સર્વર સેટિંગ ભરાઈ રહ્યા છે...")
+              target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = true;")
+              target_frame.locator("#srvUrl").fill(SRV_URL)
+              target_frame.locator("#srvKey").fill(SRV_KEY)
+              target_frame.evaluate("if(typeof saveSettings === 'function') saveSettings();")
+              target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+
+              time.sleep(1)
+              is_running = target_frame.evaluate("Boolean(window.__run)")
+              if not is_running:
+                  target_frame.locator("#runBtn").click()
+                  print("▶️ Start બટન દબાવ્યું!")
+
+              # 14 મિનિટ (28 x 30 સેકન્ડ) સુધી ચલાવો અને સ્ટેટસ બતાવો
+              for i in range(28):
+                  time.sleep(30)
+                  try:
+                      st = target_frame.locator("#stLine").inner_text()
+                      msg = target_frame.locator("#msgLine").inner_text()
+                      print(f"[{(i+1)*30}s] {st} | {msg}", flush=True)
+                      if "જગ્યા ભરાઈ ગઈ" in msg:
+                          print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
+                          break
+                  except Exception as e:
+                      print(f"[{(i+1)*30}s] સ્ટેટસ વાંચવામાં ભૂલ: {e}", flush=True)
+
+              target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+              page.screenshot(path="status.png")
+              browser.close()
+          EOF
+
+      - name: Run Perchance Generator (14 Minutes)
+        env:
+          SRV_URL: ${{ secrets.SRV_URL }}
+          SRV_KEY: ${{ secrets.SRV_KEY }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python3 runner.py
+
+      - name: Upload Status Screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perchance-status
+          path: status.png

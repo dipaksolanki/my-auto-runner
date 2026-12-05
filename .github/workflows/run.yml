@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: perchance-runner
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   run-generator:
@@ -23,7 +23,7 @@ jobs:
       - name: Create Auto-Fill & SSL-Bypass Runner
         run: |
           cat << 'EOF' > runner.py
-          import os, sys, time, ssl, urllib.request, urllib.parse, urllib.error
+          import os, re, sys, time, ssl, urllib.request, urllib.parse, urllib.error
           from playwright.sync_api import sync_playwright
 
           SRV_URL = os.environ.get("SRV_URL", "").strip()
@@ -45,7 +45,7 @@ jobs:
           srv_host = parsed_srv.netloc
           srv_base = SRV_URL[:SRV_URL.rfind("/") + 1]
 
-          # SSL વગર ચેક કરવા માટેનો context (Accept the Risk ઓટોમેટિક)
+          # SSL સર્ટિફિકેટ એરર બાયપાસ (Accept the Risk ઓટોમેટિક)
           ssl_ctx = ssl._create_unverified_context()
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -53,13 +53,13 @@ jobs:
           test_url = f"{srv_base}get_prompt.php?key={urllib.parse.quote(SRV_KEY)}&_={int(time.time())}"
           try:
               req = urllib.request.Request(test_url, headers={"User-Agent": UA})
-              with urllib.request.urlopen(req, context=ssl_ctx, timeout=20) as resp:
+              with urllib.request.urlopen(req, context=ssl_ctx, timeout=25) as resp:
                   body = resp.read().decode("utf-8", errors="replace")
                   print(f"✅ સર્વર ડાયરેક્ટ ટેસ્ટ સફળ! HTTP {resp.status} | જવાબની લંબાઈ: {len(body)} અક્ષર")
                   if '"ok":true' in body.replace(" ", ""):
                       print("🎯 get_prompt.php માંથી Prompt બરાબર મળી રહ્યો છે!")
                   else:
-                      print(f"⚠️ સર્વરનો જવાબ (Key કે ફાઈલ ચેક કરો): {body[:200]}")
+                      print(f"⚠️ સર્વરનો જવાબ: {body[:200]}")
           except urllib.error.HTTPError as e:
               err_body = e.read().decode("utf-8", errors="replace")[:200]
               print(f"❌ સર્વર HTTP ભૂલ: {e.code} {e.reason} | {err_body}")
@@ -73,19 +73,16 @@ jobs:
                   args=[
                       "--no-sandbox",
                       "--ignore-certificate-errors",
-                      "--allow-running-insecure-content",
-                      "--disable-web-security",
                       "--disable-blink-features=AutomationControlled",
                       "--autoplay-policy=no-user-gesture-required",
                   ],
               )
               context = browser.new_context(
                   ignore_https_errors=True,
-                  user_agent=UA,
                   viewport={"width": 1280, "height": 800},
               )
 
-              # SSL કે CORS ની કોઈ પણ અડચણ ના આવે તે માટે સર્વરની રિક્વેસ્ટ Python મારફતે મોકલો
+              # SSL કે CORS ની કોઈ પણ અડચણ ના આવે તે માટે તમારા સર્વરની રિક્વેસ્ટ Python મારફતે મોકલો
               def proxy_to_server(route):
                   request = route.request
                   if request.method == "OPTIONS":
@@ -132,10 +129,11 @@ jobs:
                       )
                   except Exception as e:
                       err_msg = str(e).replace(srv_host, "***")
-                      print(f"⚠️ Proxy ભૂલ: {type(e).__name__}: {err_msg}", flush=True)
+                      print(f"⚠️ Proxy ભૂલ: {type(e).__name__}: {err_msg}")
                       route.abort()
 
-              context.route(f"**://{srv_host}/**", proxy_to_server)
+              srv_pattern = re.compile(rf"^https?://{re.escape(srv_host)}(?::\d+)?/.*")
+              context.route(srv_pattern, proxy_to_server)
 
               page = context.new_page()
               print("🌐 Perchance પેજ ખૂલી રહ્યું છે...")
@@ -178,12 +176,12 @@ jobs:
                   try:
                       st = target_frame.locator("#stLine").inner_text()
                       msg = target_frame.locator("#msgLine").inner_text()
-                      print(f"[{(i+1)*30}s] {st} | {msg}", flush=True)
+                      print(f"[{(i+1)*30}s] {st} | {msg}")
                       if "જગ્યા ભરાઈ ગઈ" in msg:
                           print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
                           break
                   except Exception as e:
-                      print(f"[{(i+1)*30}s] સ્ટેટસ વાંચવામાં ભૂલ: {e}", flush=True)
+                      print(f"[{(i+1)*30}s] સ્ટેટસ વાંચવામાં ભૂલ: {e}")
 
               target_frame.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
               page.screenshot(path="status.png")
@@ -194,7 +192,7 @@ jobs:
         env:
           SRV_URL: ${{ secrets.SRV_URL }}
           SRV_KEY: ${{ secrets.SRV_KEY }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python3 runner.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python3 -u runner.py
 
       - name: Upload Status Screenshot
         if: always()

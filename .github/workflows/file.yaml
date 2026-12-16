@@ -1,0 +1,46 @@
+name: Delete run.yml logs
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type DELETE to confirm"
+        required: true
+        type: string
+
+permissions:
+  actions: write
+
+jobs:
+  delete-logs:
+    if: ${{ inputs.confirm == 'DELETE' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete logs from completed runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          runs=$(gh api --paginate \
+            "/repos/$REPOSITORY/actions/workflows/run.yml/runs" \
+            --jq '.workflow_runs[] | select(.status == "completed") | .id')
+
+          if [ -z "$runs" ]; then
+            echo "કાઢવા માટે completed runs મળ્યા નથી."
+            exit 0
+          fi
+
+          while IFS= read -r run_id; do
+            [ -z "$run_id" ] && continue
+            [ "$run_id" = "$CURRENT_RUN_ID" ] && continue
+
+            echo "Run $run_id ના logs કાઢી રહ્યા છીએ"
+            gh api --silent --method DELETE \
+              "/repos/$REPOSITORY/actions/runs/$run_id/logs"
+            sleep 0.2
+          done <<< "$runs"
+
+          echo "પૂર્ણ થયું."

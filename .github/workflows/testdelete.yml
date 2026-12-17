@@ -1,0 +1,56 @@
+name: Empty Actions list
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete all completed workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+
+          if ! runs=$(gh api --paginate \
+              "/repos/$REPOSITORY/actions/runs?per_page=100" \
+              --jq '.workflow_runs[] | select(.status == "completed") | .id'); then
+            echo "::error::Run list મેળવી શકાયું નહીં"
+            exit 1
+          fi
+
+          count=$(echo "$runs" | grep -c '[0-9]' || true)
+          echo "Runs found: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "આ run સિવાય બીજો કોઈ completed run નથી — list ખાલી છે."
+            exit 0
+          fi
+
+          ok=0; fail=0
+          while IFS= read -r run_id; do
+            [ -z "$run_id" ] && continue
+            [ "$run_id" = "$CURRENT_RUN_ID" ] && continue
+
+            if err=$(gh api --method DELETE \
+                "/repos/$REPOSITORY/actions/runs/$run_id" 2>&1); then
+              ok=$((ok + 1))
+            else
+              err=${err//$'\n'/ | }
+              echo "::error::Run $run_id delete નિષ્ફળ: $err"
+              fail=$((fail + 1))
+            fi
+            sleep 0.15
+          done <<< "$runs"
+
+          echo "Deleted: $ok | Failed: $fail"
+          if [ "$fail" -gt 0 ]; then
+            echo "::error::$fail runs નિષ્ફળ — secondary rate limit હોય તો 5-10 min રાહ જોઈ ફરી Run કરો (પહેલેથી delete થયેલા ફરી delete નહીં થાય)"
+            exit 1
+          fi
+          echo "પૂર્ણ — હવે ફક્ત આ (ચાલુ) run બાકી છે."

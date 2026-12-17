@@ -1,31 +1,14 @@
-name: Delete run.yml logs
-
-on:
-  workflow_dispatch:
-    inputs:
-      confirm:
-        description: "Type DELETE to confirm"
-        required: true
-        type: string
-
-permissions:
-  actions: write
-
-jobs:
-  delete-logs:
-    if: ${{ inputs.confirm == 'DELETE' }}
-    runs-on: ubuntu-latest
-    steps:
       - name: Delete logs from completed runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           CURRENT_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_FILE: "ci.yml"   # અહીં તમારી વાસ્તવિક ફાઇલનું નામ લખો
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           runs=$(gh api --paginate \
-            "/repos/$REPOSITORY/actions/workflows/run.yml/runs" \
+            "/repos/$REPOSITORY/actions/workflows/$WORKFLOW_FILE/runs" \
             --jq '.workflow_runs[] | select(.status == "completed") | .id')
 
           if [ -z "$runs" ]; then
@@ -38,8 +21,10 @@ jobs:
             [ "$run_id" = "$CURRENT_RUN_ID" ] && continue
 
             echo "Run $run_id ના logs કાઢી રહ્યા છીએ"
-            gh api --silent --method DELETE \
-              "/repos/$REPOSITORY/actions/runs/$run_id/logs"
+            if ! gh api --silent --method DELETE \
+              "/repos/$REPOSITORY/actions/runs/$run_id/logs"; then
+              echo "::warning::Run $run_id ના logs કાઢી શકાયા નહીં"
+            fi
             sleep 0.2
           done <<< "$runs"
 

@@ -1,4 +1,4 @@
-name: Delete all run logs
+name: Empty Actions list
 
 on:
   workflow_dispatch:
@@ -7,10 +7,10 @@ permissions:
   actions: write
 
 jobs:
-  delete-logs:
+  purge:
     runs-on: ubuntu-latest
     steps:
-      - name: Delete logs of completed runs
+      - name: Delete all completed workflow runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -18,7 +18,6 @@ jobs:
         run: |
           set -uo pipefail
 
-          # બધા workflows ના completed runs (500 runs સહિત, દરેક page auto-fetch)
           if ! runs=$(gh api --paginate \
               "/repos/$REPOSITORY/actions/runs?per_page=100" \
               --jq '.workflow_runs[] | select(.status == "completed") | .id'); then
@@ -27,33 +26,31 @@ jobs:
           fi
 
           count=$(echo "$runs" | grep -c '[0-9]' || true)
-          echo "Completed runs found: $count"
+          echo "Runs found: $count"
           if [ "$count" -eq 0 ]; then
-            echo "::error::કોઈ completed run મળ્યો નહીં"
-            exit 1
+            echo "આ run સિવાય બીજો કોઈ completed run નથી — list ખાલી છે."
+            exit 0
           fi
 
-          ok=0; fail=0; skip=0
+          ok=0; fail=0
           while IFS= read -r run_id; do
             [ -z "$run_id" ] && continue
-
-            # ચાલુ run (image માં #1) skip — એ હજી running છે, delete થઈ શકે નહીં
-            if [ "$run_id" = "$CURRENT_RUN_ID" ]; then
-              skip=$((skip + 1))
-              continue
-            fi
+            [ "$run_id" = "$CURRENT_RUN_ID" ] && continue
 
             if err=$(gh api --method DELETE \
-                "/repos/$REPOSITORY/actions/runs/$run_id/logs" 2>&1); then
+                "/repos/$REPOSITORY/actions/runs/$run_id" 2>&1); then
               ok=$((ok + 1))
             else
               err=${err//$'\n'/ | }
-              echo "::error::Run $run_id: $err"
+              echo "::error::Run $run_id delete નિષ્ફળ: $err"
               fail=$((fail + 1))
             fi
-            sleep 0.1
+            sleep 0.15
           done <<< "$runs"
 
-          echo "Deleted: $ok | Failed: $fail | Skipped (current): $skip"
-          [ "$fail" -eq 0 ] || exit 1
-          echo "પૂર્ણ થયું."
+          echo "Deleted: $ok | Failed: $fail"
+          if [ "$fail" -gt 0 ]; then
+            echo "::error::$fail runs નિષ્ફળ — secondary rate limit હોય તો 5-10 min રાહ જોઈ ફરી Run કરો (પહેલેથી delete થયેલા ફરી delete નહીં થાય)"
+            exit 1
+          fi
+          echo "પૂર્ણ — હવે ફક્ત આ (ચાલુ) run બાકી છે."

@@ -18,25 +18,39 @@ jobs:
         run: |
           set -uo pipefail
 
-          runs=$(gh api --paginate \
-            "/repos/$REPOSITORY/actions/workflows/run.yml/runs" \
-            --jq '.workflow_runs[] | select(.status == "completed") | .id')
-
-          if [ -z "$runs" ]; then
-            echo "કાઢવા માટે completed runs મળ્યા નથી."
-            exit 0
+          # 1) List call fail થાય તો અહીં જ fail થશે (gh નો HTTP error પણ દેખાશે)
+          if ! runs=$(gh api --paginate \
+              "/repos/$REPOSITORY/actions/workflows/run.yml/runs" \
+              --jq '.workflow_runs[] | select(.status == "completed") | .id'); then
+            echo "::error::Run list મેળવી શકાયું નહીં — workflow file name (run.yml) ચેક કરો"
+            exit 1
           fi
 
+          count=$(echo "$runs" | grep -c '[0-9]' || true)
+          echo "Completed runs found: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::કોઈ completed run મળ્યો નહીં — file name/branch ચેક કરો"
+            exit 1
+          fi
+
+          # 2) દરેક DELETE નું ખરું પરિણામ નોંધો
+          ok=0; fail=0
           while IFS= read -r run_id; do
             [ -z "$run_id" ] && continue
             [ "$run_id" = "$CURRENT_RUN_ID" ] && continue
 
-            echo "Run $run_id ના logs કાઢી રહ્યા છીએ"
-            if ! gh api --silent --method DELETE \
-              "/repos/$REPOSITORY/actions/runs/$run_id/logs"; then
-              echo "::warning::Run $run_id ના logs કાઢી શકાયા નહીં"
+            if err=$(gh api --method DELETE \
+                "/repos/$REPOSITORY/actions/runs/$run_id/logs" 2>&1); then
+              echo "OK: Run $run_id ના logs delete થયા"
+              ok=$((ok + 1))
+            else
+              err=${err//$'\n'/ | }
+              echo "::error::Run $run_id નિષ્ફળ: $err"
+              fail=$((fail + 1))
             fi
             sleep 0.2
           done <<< "$runs"
 
+          echo "Success: $ok, Failed: $fail"
+          [ "$fail" -eq 0 ] || exit 1   # એકપણ fail હોય તો run લાલ થશે
           echo "પૂર્ણ થયું."

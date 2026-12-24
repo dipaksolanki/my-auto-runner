@@ -25,7 +25,7 @@ jobs:
           from playwright.sync_api import sync_playwright
 
           # ⭐ એક જ બ્રાઉઝરમાં કેટલા ટેબ ચલાવવા છે? (2 અથવા 3 સૌથી બેસ્ટ છે)
-          NUM_TABS = 3
+          NUM_TABS = 1
 
           SRV_URL = os.environ.get("SRV_URL", "").strip()
           SRV_KEY = os.environ.get("SRV_KEY", "").strip()

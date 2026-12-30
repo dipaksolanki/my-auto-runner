@@ -1,0 +1,216 @@
+name: New Perchance 24x7 Auto Runner
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: perchance-runner
+  cancel-in-progress: true
+
+jobs:
+  run-generator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Install Playwright, Chrome & Gujarati Fonts
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y xvfb fonts-noto-core
+          pip install playwright
+          playwright install chrome
+
+      - name: Create Multi-Tab Runner
+        run: |
+          cat << 'EOF' > runner.py
+          import os, re, sys, time, ssl, urllib.request, urllib.parse, urllib.error
+          from playwright.sync_api import sync_playwright
+
+          # ⭐ એક જ બ્રાઉઝરમાં કેટલા ટેબ ચલાવવા છે? (2 અથવા 3 સૌથી બેસ્ટ છે)
+          NUM_TABS = 5
+
+          SRV_URL = os.environ.get("SRV_URL", "").strip()
+          SRV_KEY = os.environ.get("SRV_KEY", "").strip()
+
+          if not SRV_URL or not SRV_KEY:
+              print("❌ ભૂલ: GitHub Secrets માં SRV_URL અને SRV_KEY સેટ કરેલા નથી!")
+              sys.exit(1)
+
+          if not SRV_URL.startswith("http://") and not SRV_URL.startswith("https://"):
+              SRV_URL = "https://" + SRV_URL
+          if SRV_URL.startswith("http://"):
+              SRV_URL = "https://" + SRV_URL[len("http://"):]
+          if not SRV_URL.lower().endswith(".php"):
+              SRV_URL = SRV_URL.rstrip("/") + "/ai/save.php"
+
+          parsed_srv = urllib.parse.urlparse(SRV_URL)
+          srv_host = parsed_srv.netloc
+          srv_base = SRV_URL[:SRV_URL.rfind("/") + 1]
+
+          ssl_ctx = ssl._create_unverified_context()
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+          test_url = f"{srv_base}get_prompt.php?key={urllib.parse.quote(SRV_KEY)}&_={int(time.time())}"
+          try:
+              req = urllib.request.Request(test_url, headers={"User-Agent": UA})
+              with urllib.request.urlopen(req, context=ssl_ctx, timeout=25) as resp:
+                  body = resp.read().decode("utf-8", errors="replace")
+                  print(f"✅ સર્વર ડાયરેક્ટ ટેસ્ટ સફળ! HTTP {resp.status}")
+          except Exception as e:
+              print(f"❌ સર્વર કનેક્શન ભૂલ: {type(e).__name__}: {str(e).replace(srv_host, '***')}")
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  channel="chrome",
+                  headless=False,
+                  args=[
+                      "--no-sandbox",
+                      "--ignore-certificate-errors",
+                      "--disable-blink-features=AutomationControlled",
+                      "--autoplay-policy=no-user-gesture-required",
+                      "--disable-background-timer-throttling",
+                      "--disable-backgrounding-occluded-windows",
+                      "--disable-renderer-backgrounding",
+                  ],
+              )
+              context = browser.new_context(
+                  ignore_https_errors=True,
+                  viewport={"width": 1280, "height": 800},
+              )
+
+              def proxy_to_server(route):
+                  request = route.request
+                  if request.method == "OPTIONS":
+                      route.fulfill(
+                          status=204,
+                          headers={
+                              "Access-Control-Allow-Origin": "*",
+                              "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                              "Access-Control-Allow-Headers": "*",
+                          },
+                      )
+                      return
+                  try:
+                      post_data = request.post_data_buffer
+                      headers = {"User-Agent": UA}
+                      ct = request.headers.get("content-type")
+                      if ct:
+                          headers["Content-Type"] = ct
+                      up_req = urllib.request.Request(
+                          request.url,
+                          data=post_data,
+                          headers=headers,
+                          method=request.method,
+                      )
+                      with urllib.request.urlopen(up_req, context=ssl_ctx, timeout=45) as resp:
+                          resp_body = resp.read()
+                          resp_ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+                          route.fulfill(
+                              status=resp.status,
+                              headers={
+                                  "Content-Type": resp_ct,
+                                  "Access-Control-Allow-Origin": "*",
+                              },
+                              body=resp_body,
+                          )
+                  except urllib.error.HTTPError as e:
+                      route.fulfill(
+                          status=e.code,
+                          headers={
+                              "Content-Type": "application/json; charset=utf-8",
+                              "Access-Control-Allow-Origin": "*",
+                          },
+                          body=e.read(),
+                      )
+                  except Exception as e:
+                      err_msg = str(e).replace(srv_host, "***")
+                      print(f"⚠️ Proxy ભૂલ: {type(e).__name__}: {err_msg}")
+                      route.abort()
+
+              srv_pattern = re.compile(rf"^https?://{re.escape(srv_host)}(?::\d+)?/.*")
+              context.route(srv_pattern, proxy_to_server)
+
+              frames = []
+              pages = []
+
+              for t in range(NUM_TABS):
+                  pg = context.new_page()
+                  pages.append(pg)
+                  print(f"🌐 [Tab {t+1}/{NUM_TABS}] Perchance પેજ ખૂલી રહ્યું છે...")
+                  pg.goto("https://perchance.org/y6cozz7yu8", timeout=60000)
+
+                  tf = None
+                  for _ in range(40):
+                      for fr in pg.frames:
+                          try:
+                              if fr.locator("#srvUrl").count() > 0:
+                                  tf = fr
+                                  break
+                          except Exception:
+                              pass
+                      if tf:
+                          break
+                      time.sleep(1)
+
+                  if not tf:
+                      print(f"⚠️ [Tab {t+1}] ફ્રેમ ન મળી, આગળ વધીએ...")
+                      continue
+
+                  tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = true;")
+                  tf.locator("#srvUrl").fill(SRV_URL)
+                  tf.locator("#srvKey").fill(SRV_KEY)
+                  tf.evaluate("if(typeof saveSettings === 'function') saveSettings();")
+                  tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+
+                  time.sleep(1)
+                  if not tf.evaluate("Boolean(window.__run)"):
+                      tf.locator("#runBtn").click()
+                  print(f"▶️ [Tab {t+1}] ચાલુ થઈ ગયું!")
+                  frames.append((t + 1, tf))
+
+                  # બે ટેબ એક જ સેકન્ડે સર્વરને હિટ ન કરે તે માટે 8 સેકન્ડનું અંતર
+                  if t < NUM_TABS - 1:
+                      time.sleep(8)
+
+              if not frames:
+                  print("❌ એક પણ ટેબ ચાલુ ન થઈ શક્યું!")
+                  sys.exit(1)
+
+              # 14 મિનિટ સુધી બધા ટેબનું સ્ટેટસ બતાવો
+              for i in range(28):
+                  time.sleep(30)
+                  stop_all = False
+                  lines = []
+                  for tab_no, tf in frames:
+                      try:
+                          st = tf.locator("#stLine").inner_text()
+                          msg = tf.locator("#msgLine").inner_text()
+                          lines.append(f"  [Tab {tab_no}] {st} | {msg}")
+                          if "જગ્યા ભરાઈ ગઈ" in msg:
+                              stop_all = True
+                      except Exception as e:
+                          lines.append(f"  [Tab {tab_no}] ભૂલ: {e}")
+                  print(f"⏱️ {(i+1)*30}s:\n" + "\n".join(lines))
+                  if stop_all:
+                      print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
+                      break
+
+              for _, tf in frames:
+                  try:
+                      tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+                  except Exception:
+                      pass
+              pages[0].screenshot(path="status.png")
+              browser.close()
+          EOF
+
+      - name: Run Perchance Generator (14 Minutes)
+        env:
+          SRV_URL: ${{ secrets.SRV_URL }}
+          SRV_KEY: ${{ secrets.SRV_KEY }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python3 -u runner.py
+
+      - name: Upload Status Screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perchance-status
+          path: status.png

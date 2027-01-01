@@ -1,21 +1,16 @@
-name: Perchance 24x7 Auto Runner
+name: New Perchance 24x7 Auto Runner
 
 on:
-  schedule:
-    # દર કલાકે :30 મિનિટે (UTC) = ભારતમાં દર કલાકે :00
-    # GitHub hosted runner પર વારંવાર ચલાવવાથી Cloudflare વહેલું રોકે છે,
-    # એટલે પહેલા આ frequency થી test કરો.
-    - cron: "30 * * * *"
   workflow_dispatch:
 
 concurrency:
   group: perchance-runner
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   run-generator:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 18
 
     steps:
       - name: Setup Python 3.12
@@ -23,27 +18,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache pip packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-py312-playwright-1.49.0
-
       - name: Install Playwright, Chrome & Gujarati Fonts
         run: |
           sudo apt-get update -y && sudo apt-get install -y xvfb fonts-noto-core
-          pip install playwright==1.49.0
+          pip install playwright
           playwright install chrome
 
       - name: Create Multi-Tab Runner
         run: |
-          cat << 'PYEOF' > runner.py
+          cat << 'EOF' > runner.py
           import os, re, sys, time, ssl, urllib.request, urllib.parse, urllib.error
           from playwright.sync_api import sync_playwright
 
-          # ⭐ એક જ બ્રાઉઝરમાં કેટલા ટેબ ચલાવવા છે? 1 જ રાખો.
-          # વધુ ટેબ = એક જ IP પર વધુ ઝડપી traffic = captcha વહેલો આવશે.
-          NUM_TABS = 1
+          # ⭐ એક જ બ્રાઉઝરમાં કેટલા ટેબ ચલાવવા છે? (2 અથવા 3 સૌથી બેસ્ટ છે; વધુ ટેબથી captcha/RAM ની સમસ્યા થઈ શકે)
+          NUM_TABS = 5
 
           SRV_URL = os.environ.get("SRV_URL", "").strip()
           SRV_KEY = os.environ.get("SRV_KEY", "").strip()
@@ -78,6 +66,25 @@ jobs:
                   text = text.replace(srv_host, "***")
               return text
 
+          def pump_wait(pg, ms):
+              try:
+                  if pg and not pg.is_closed():
+                      pg.wait_for_timeout(ms)
+                      return
+              except Exception:
+                  pass
+              time.sleep(ms / 1000.0)
+
+          def safe_screenshot(page, path):
+              if not page:
+                  return
+              try:
+                  if not page.is_closed():
+                      page.screenshot(path=path)
+                      print(f"📸 Screenshot saved: {path}")
+              except Exception as e:
+                  print(f"⚠️ Screenshot ભૂલ: {mask_secret(e)}")
+
           ssl_ctx = ssl._create_unverified_context()
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -89,57 +96,6 @@ jobs:
                   print(f"✅ સર્વર ડાયરેક્ટ ટેસ્ટ સફળ! HTTP {resp.status}")
           except Exception as e:
               print(f"❌ સર્વર કનેક્શન ભૂલ: {type(e).__name__}: {mask_secret(e)}")
-
-          def safe_screenshot(page, path):
-              if not page:
-                  return
-              try:
-                  if not page.is_closed():
-                      page.screenshot(path=path)
-                      print(f"📸 Screenshot saved: {path}")
-              except Exception as e:
-                  print(f"⚠️ Screenshot ન લઈ શકાયું ({path}): {mask_secret(e)}")
-
-          # ⭐ time.sleep() ને બદલે Playwright event loop ચાલુ રાખીને રાહ જોવા માટે
-          def pump_wait(pg, ms):
-              try:
-                  if pg and not pg.is_closed():
-                      pg.wait_for_timeout(ms)
-                      return
-              except Exception:
-                  pass
-              time.sleep(ms / 1000.0)
-
-          def is_cloudflare_challenge(pg):
-              try:
-                  title = (pg.title() or "").lower()
-              except Exception:
-                  title = ""
-              if (
-                  "just a moment" in title
-                  or "attention required" in title
-                  or "sorry, you have been blocked" in title
-              ):
-                  return True
-
-              for fr in pg.frames:
-                  try:
-                      frame_url = (fr.url or "").lower()
-                      sample = (
-                          fr.evaluate(
-                              "document.body ? document.body.innerText.slice(0, 2000) : ''"
-                          )
-                          or ""
-                      ).lower()
-                  except Exception:
-                      continue
-                  if "verify you are human" in sample or "sorry, you have been blocked" in sample:
-                      return True
-                  if "challenges.cloudflare.com" in frame_url and (
-                      "cloudflare" in sample or "verify" in sample
-                  ):
-                      return True
-              return False
 
           exit_code = 0
 
@@ -161,8 +117,6 @@ jobs:
               context = browser.new_context(
                   ignore_https_errors=True,
                   viewport={"width": 1280, "height": 800},
-                  locale="en-IN",
-                  timezone_id="Asia/Kolkata",
               )
 
               def proxy_to_server(route):
@@ -197,7 +151,7 @@ jobs:
                           headers=headers,
                           method=request.method,
                       )
-                      with urllib.request.urlopen(up_req, context=ssl_ctx, timeout=30) as resp:
+                      with urllib.request.urlopen(up_req, context=ssl_ctx, timeout=45) as resp:
                           resp_body = resp.read()
                           resp_ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
                           route.fulfill(
@@ -231,82 +185,6 @@ jobs:
               )
               context.route(srv_pattern, proxy_to_server)
 
-              # 🔎 Diagnostic: image generation / server requests ક્યાં અટકે છે એ જોવા માટે
-              def diag_write(text):
-                  print(text, flush=True)
-                  try:
-                      with open("diag.txt", "a", encoding="utf-8") as f:
-                          f.write(str(text) + "\n")
-                  except Exception:
-                      pass
-
-              def redact_url(url):
-                  try:
-                      parsed = urllib.parse.urlparse(str(url))
-                      qs = []
-                      for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
-                          if k.lower() in ("userkey", "key", "api_key", "apikey"):
-                              qs.append((k, "***"))
-                          else:
-                              qs.append((k, v))
-                      clean = parsed._replace(query=urllib.parse.urlencode(qs)).geturl()
-                  except Exception:
-                      clean = str(url)
-                  return mask_secret(clean)
-
-              def interesting_url(url):
-                  u = str(url).lower()
-                  return (
-                      "image-generation.perchance.org" in u
-                      or srv_host.lower() in u
-                      or ("perchance.org" in u and "/api/" in u)
-                  )
-
-              req_start = {}
-
-              def on_request(req):
-                  try:
-                      if req.resource_type not in ("xhr", "fetch"):
-                          return
-                      url = req.url
-                      if not interesting_url(url):
-                          return
-                      req_start[id(req)] = time.time()
-                      diag_write(f"➡️ REQ {req.method} {redact_url(url)}")
-                  except Exception:
-                      pass
-
-              def on_response(resp):
-                  try:
-                      req = resp.request
-                      url = req.url
-                      if not interesting_url(url):
-                          return
-                      started = req_start.pop(id(req), None)
-                      dur = f"{time.time() - started:.1f}s" if started else "?s"
-                      diag_write(f"⬅️ RESP {resp.status} ({dur}) {redact_url(url)}")
-                  except Exception:
-                      pass
-
-              def on_request_failed(req):
-                  try:
-                      url = req.url
-                      if not interesting_url(url):
-                          return
-                      started = req_start.pop(id(req), None)
-                      dur = f"{time.time() - started:.1f}s" if started else "?s"
-                      try:
-                          failure_text = req.failure or ""
-                      except Exception:
-                          failure_text = ""
-                      diag_write(f"⚠️ REQ FAILED ({dur}) {mask_secret(failure_text)} {redact_url(url)}")
-                  except Exception:
-                      pass
-
-              context.on("request", on_request)
-              context.on("response", on_response)
-              context.on("requestfailed", on_request_failed)
-
               frames = []
               pages = []
 
@@ -323,17 +201,10 @@ jobs:
                           )
                       except Exception as e:
                           print(f"⚠️ [Tab {t+1}] પેજ ખૂલવામાં ભૂલ: {mask_secret(e)}")
-                          safe_screenshot(pg, f"tab{t+1}-goto-error.png")
                           continue
 
                       tf = None
-                      for _ in range(30):
-                          if is_cloudflare_challenge(pg):
-                              print("🛑 Cloudflare challenge/captcha દેખાય છે. આ run અહીં બંધ કરીએ છીએ.")
-                              print("   GitHub hosted IP પર આ વારંવાર આવશે. આગળ retry નહીં કરીએ, જેથી IP વધુ ખરાબ ન થાય.")
-                              safe_screenshot(pg, "challenge.png")
-                              exit_code = 2
-                              break
+                      for _ in range(40):
                           for fr in pg.frames:
                               try:
                                   if fr.locator("#srvUrl").count() > 0:
@@ -341,16 +212,12 @@ jobs:
                                       break
                               except Exception:
                                   pass
-                          if tf or exit_code == 2:
+                          if tf:
                               break
                           pump_wait(pg, 1000)
 
-                      if exit_code == 2:
-                          break
-
                       if not tf:
-                          print(f"⚠️ [Tab {t+1}] generator frame ન મળી. Challenge screenshot જુઓ.")
-                          safe_screenshot(pg, f"tab{t+1}-no-frame.png")
+                          print(f"⚠️ [Tab {t+1}] ફ્રેમ ન મળી, આગળ વધીએ...")
                           continue
 
                       try:
@@ -364,34 +231,27 @@ jobs:
                           if not tf.evaluate("Boolean(window.__run)"):
                               tf.locator("#runBtn").wait_for(state="visible", timeout=10000)
                               tf.locator("#runBtn").click()
-                      except SystemExit:
-                          raise
                       except Exception as e:
                           print(f"⚠️ [Tab {t+1}] Setup/Start માં ભૂલ: {mask_secret(e)}")
-                          safe_screenshot(pg, f"tab{t+1}-setup-error.png")
                           continue
 
                       print(f"▶️ [Tab {t+1}] ચાલુ થઈ ગયું!")
                       frames.append((t + 1, tf))
+
+                      # બે ટેબ એક જ સેકન્ડે સર્વરને હિટ ન કરે તે માટે 8 સેકન્ડનું અંતર
                       if t < NUM_TABS - 1:
                           pump_wait(pg, 8000)
 
-                  if exit_code != 2 and not frames:
+                  if not frames:
                       print("❌ એક પણ ટેબ ચાલુ ન થઈ શક્યું!")
                       exit_code = 1
-
-                  # 12 મિનિટ સુધી બધા ટેબનું સ્ટેટસ બતાવો (install સમય સાથે 20 મિનિટ timeout માં સલામત)
-                  if frames:
-                      last_state = ""
-                      stuck_cycles = 0
-                      dumped_stuck = False
+                  else:
                       active_pg = frames[0][1].page
-
-                      for i in range(24):
+                      # 14 મિનિટ સુધી બધા ટેબનું સ્ટેટસ બતાવો
+                      for i in range(28):
                           pump_wait(active_pg, 30000)
                           stop_all = False
                           lines = []
-
                           for tab_no, tf in frames:
                               try:
                                   st = tf.locator("#stLine").inner_text(timeout=5000)
@@ -401,34 +261,16 @@ jobs:
                                       stop_all = True
                               except Exception as e:
                                   lines.append(f"  [Tab {tab_no}] ભૂલ: {mask_secret(e)}")
-
                           print(f"⏱️ {(i+1)*30}s:\n" + "\n".join(lines))
-
-                          current_state = "\n".join(lines)
-                          if current_state == last_state:
-                              stuck_cycles += 1
-                          else:
-                              stuck_cycles = 0
-                              last_state = current_state
-                              dumped_stuck = False
-
-                          if stuck_cycles >= 2 and not dumped_stuck:
-                              dumped_stuck = True
-                              diag_write("🧾 STUCK DIAGNOSTIC: status 60s+ બદલાયું નથી. નીચે generator box/page નું છેલ્લું લખાણ છે:")
-                              safe_screenshot(active_pg, "stuck.png")
-                              for tab_no2, tf2 in frames:
-                                  try:
-                                      body_text = tf2.locator("body").inner_text(timeout=3000)
-                                      tail_lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()][-30:]
-                                      diag_write(f"--- Tab {tab_no2} generator page last lines ---")
-                                      for ln in tail_lines:
-                                          diag_write("  " + mask_secret(ln)[:300])
-                                  except Exception as e:
-                                      diag_write(f"  Tab {tab_no2} page text ન મળ્યું: {mask_secret(e)}")
-
                           if stop_all:
                               print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
                               break
+
+                      for _, tf in frames:
+                          try:
+                              tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
+                          except Exception:
+                              pass
               finally:
                   target_pg = frames[0][1].page if frames else (pages[-1] if pages else None)
                   safe_screenshot(target_pg, "status.png")
@@ -438,20 +280,18 @@ jobs:
                       pass
 
               sys.exit(exit_code)
-          PYEOF
+          EOF
 
-      - name: Run Perchance Generator (12 Minutes)
+      - name: Run Perchance Generator (14 Minutes)
         env:
           SRV_URL: ${{ secrets.SRV_URL }}
           SRV_KEY: ${{ secrets.SRV_KEY }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 -u runner.py
 
-      - name: Upload Screenshots
+      - name: Upload Status Screenshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: perchance-debug
-          path: |
-            *.png
-            *.txt
+          name: perchance-status
+          path: status.png
           if-no-files-found: ignore

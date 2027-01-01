@@ -394,10 +394,11 @@ jobs:
                 sys.exit(exit_code)
             EOF
 
-      - name: Run Perchance Generator (10 Minutes Test)
-        no_output_timeout: 15m
-        command: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 -u runner.py
+      - run:
+          name: Run Perchance Generator (10 Minutes Test)
+          no_output_timeout: 15m
+          command: |
+            xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 -u runner.py
 
       - store_artifacts:
           path: debug_artifacts

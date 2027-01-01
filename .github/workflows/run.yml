@@ -16,12 +16,13 @@ jobs:
   run-generator:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+
     steps:
-      - name: Cache Playwright browsers
+      - name: Cache pip packages
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chrome-1.49.0
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-playwright-1.49.0
 
       - name: Install Playwright, Chrome & Gujarati Fonts
         run: |
@@ -50,8 +51,11 @@ jobs:
               SRV_URL = "https://" + SRV_URL
           if SRV_URL.startswith("http://"):
               SRV_URL = "https://" + SRV_URL[len("http://"):]
-          if not SRV_URL.lower().endswith(".php"):
-              SRV_URL = SRV_URL.rstrip("/") + "/ai/save.php"
+
+          parsed_tmp = urllib.parse.urlparse(SRV_URL)
+          if not parsed_tmp.path.lower().endswith(".php"):
+              base_path = parsed_tmp.path.rstrip("/") + "/ai/save.php"
+              SRV_URL = parsed_tmp._replace(path=base_path).geturl()
 
           parsed_srv = urllib.parse.urlparse(SRV_URL)
           srv_host = parsed_srv.netloc
@@ -61,6 +65,8 @@ jobs:
               text = str(text)
               if SRV_KEY:
                   text = text.replace(SRV_KEY, "***")
+                  text = text.replace(urllib.parse.quote(SRV_KEY, safe=""), "***")
+                  text = text.replace(urllib.parse.quote_plus(SRV_KEY), "***")
               if SRV_URL:
                   text = text.replace(SRV_URL, "***")
               if srv_host:
@@ -80,29 +86,53 @@ jobs:
               print(f"❌ સર્વર કનેક્શન ભૂલ: {type(e).__name__}: {mask_secret(e)}")
 
           def safe_screenshot(page, path):
+              if not page:
+                  return
               try:
-                  page.screenshot(path=path)
-                  print(f"📸 Screenshot saved: {path}")
+                  if not page.is_closed():
+                      page.screenshot(path=path)
+                      print(f"📸 Screenshot saved: {path}")
               except Exception as e:
                   print(f"⚠️ Screenshot ન લઈ શકાયું ({path}): {mask_secret(e)}")
+
+          # ⭐ time.sleep() ને બદલે Playwright event loop ચાલુ રાખીને રાહ જોવા માટે
+          def pump_wait(pg, ms):
+              try:
+                  if pg and not pg.is_closed():
+                      pg.wait_for_timeout(ms)
+                      return
+              except Exception:
+                  pass
+              time.sleep(ms / 1000.0)
 
           def is_cloudflare_challenge(pg):
               try:
                   title = (pg.title() or "").lower()
               except Exception:
                   title = ""
-              if "just a moment" in title or "attention required" in title or "sorry, you have been blocked" in title:
+              if (
+                  "just a moment" in title
+                  or "attention required" in title
+                  or "sorry, you have been blocked" in title
+              ):
                   return True
+
               for fr in pg.frames:
                   try:
                       frame_url = (fr.url or "").lower()
-                      text = fr.locator("body").inner_text(timeout=700).lower()
+                      sample = (
+                          fr.evaluate(
+                              "document.body ? document.body.innerText.slice(0, 2000) : ''"
+                          )
+                          or ""
+                      ).lower()
                   except Exception:
                       continue
-                  sample = text[:2000]
                   if "verify you are human" in sample or "sorry, you have been blocked" in sample:
                       return True
-                  if "challenges.cloudflare.com" in frame_url and "cloudflare" in sample:
+                  if "challenges.cloudflare.com" in frame_url and (
+                      "cloudflare" in sample or "verify" in sample
+                  ):
                       return True
               return False
 
@@ -122,6 +152,7 @@ jobs:
                       "--disable-renderer-backgrounding",
                   ],
               )
+
               context = browser.new_context(
                   ignore_https_errors=True,
                   viewport={"width": 1280, "height": 800},
@@ -131,22 +162,30 @@ jobs:
 
               def proxy_to_server(route):
                   request = route.request
+                  origin = request.headers.get("origin") or "*"
+                  req_headers = request.headers.get("access-control-request-headers") or "*"
+
                   if request.method == "OPTIONS":
                       route.fulfill(
                           status=204,
                           headers={
-                              "Access-Control-Allow-Origin": "*",
+                              "Access-Control-Allow-Origin": origin,
                               "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                              "Access-Control-Allow-Headers": "*",
+                              "Access-Control-Allow-Headers": req_headers,
                           },
                       )
                       return
+
                   try:
                       post_data = request.post_data_buffer
+                      if post_data is None and request.method in ("POST", "PUT", "PATCH"):
+                          post_data = b""
+
                       headers = {"User-Agent": UA}
                       ct = request.headers.get("content-type")
                       if ct:
                           headers["Content-Type"] = ct
+
                       up_req = urllib.request.Request(
                           request.url,
                           data=post_data,
@@ -160,24 +199,31 @@ jobs:
                               status=resp.status,
                               headers={
                                   "Content-Type": resp_ct,
-                                  "Access-Control-Allow-Origin": "*",
+                                  "Access-Control-Allow-Origin": origin,
                               },
                               body=resp_body,
                           )
                   except urllib.error.HTTPError as e:
+                      try:
+                          err_body = e.read()
+                      except Exception:
+                          err_body = b""
                       route.fulfill(
                           status=e.code,
                           headers={
                               "Content-Type": "application/json; charset=utf-8",
-                              "Access-Control-Allow-Origin": "*",
+                              "Access-Control-Allow-Origin": origin,
                           },
-                          body=e.read(),
+                          body=err_body,
                       )
                   except Exception as e:
                       print(f"⚠️ Proxy ભૂલ: {type(e).__name__}: {mask_secret(e)}")
                       route.abort()
 
-              srv_pattern = re.compile(rf"^https?://{re.escape(srv_host)}(?::\d+)?/.*")
+              srv_pattern = re.compile(
+                  rf"^https?://{re.escape(srv_host)}(?::\d+)?/.*",
+                  re.IGNORECASE,
+              )
               context.route(srv_pattern, proxy_to_server)
 
               # 🔎 Diagnostic: image generation / server requests ક્યાં અટકે છે એ જોવા માટે
@@ -292,10 +338,11 @@ jobs:
                                   pass
                           if tf or exit_code == 2:
                               break
-                          time.sleep(1)
+                          pump_wait(pg, 1000)
 
                       if exit_code == 2:
                           break
+
                       if not tf:
                           print(f"⚠️ [Tab {t+1}] generator frame ન મળી. Challenge screenshot જુઓ.")
                           safe_screenshot(pg, f"tab{t+1}-no-frame.png")
@@ -308,7 +355,7 @@ jobs:
                           tf.locator("#srvKey").fill(SRV_KEY)
                           tf.evaluate("if(typeof saveSettings === 'function') saveSettings();")
                           tf.evaluate("const b = document.getElementById('setupBox'); if(b) b.open = false;")
-                          time.sleep(1)
+                          pump_wait(pg, 1000)
                           if not tf.evaluate("Boolean(window.__run)"):
                               tf.locator("#runBtn").wait_for(state="visible", timeout=10000)
                               tf.locator("#runBtn").click()
@@ -321,9 +368,8 @@ jobs:
 
                       print(f"▶️ [Tab {t+1}] ચાલુ થઈ ગયું!")
                       frames.append((t + 1, tf))
-
                       if t < NUM_TABS - 1:
-                          time.sleep(8)
+                          pump_wait(pg, 8000)
 
                   if exit_code != 2 and not frames:
                       print("❌ એક પણ ટેબ ચાલુ ન થઈ શક્યું!")
@@ -334,20 +380,25 @@ jobs:
                       last_state = ""
                       stuck_cycles = 0
                       dumped_stuck = False
+                      active_pg = frames[0][1].page
+
                       for i in range(24):
-                          time.sleep(30)
+                          pump_wait(active_pg, 30000)
                           stop_all = False
                           lines = []
+
                           for tab_no, tf in frames:
                               try:
-                                  st = tf.locator("#stLine").inner_text()
-                                  msg = tf.locator("#msgLine").inner_text()
+                                  st = tf.locator("#stLine").inner_text(timeout=5000)
+                                  msg = tf.locator("#msgLine").inner_text(timeout=5000)
                                   lines.append(f"  [Tab {tab_no}] {st} | {msg}")
                                   if "જગ્યા ભરાઈ ગઈ" in msg:
                                       stop_all = True
                               except Exception as e:
                                   lines.append(f"  [Tab {tab_no}] ભૂલ: {mask_secret(e)}")
+
                           print(f"⏱️ {(i+1)*30}s:\n" + "\n".join(lines))
+
                           current_state = "\n".join(lines)
                           if current_state == last_state:
                               stuck_cycles += 1
@@ -355,10 +406,11 @@ jobs:
                               stuck_cycles = 0
                               last_state = current_state
                               dumped_stuck = False
+
                           if stuck_cycles >= 2 and not dumped_stuck:
                               dumped_stuck = True
                               diag_write("🧾 STUCK DIAGNOSTIC: status 60s+ બદલાયું નથી. નીચે generator box/page નું છેલ્લું લખાણ છે:")
-                              safe_screenshot(pages[0], "stuck.png")
+                              safe_screenshot(active_pg, "stuck.png")
                               for tab_no2, tf2 in frames:
                                   try:
                                       body_text = tf2.locator("body").inner_text(timeout=3000)
@@ -368,12 +420,13 @@ jobs:
                                           diag_write("  " + mask_secret(ln)[:300])
                                   except Exception as e:
                                       diag_write(f"  Tab {tab_no2} page text ન મળ્યું: {mask_secret(e)}")
+
                           if stop_all:
                               print("🛑 સર્વર ફૂલ થઈ ગયું છે, રનર બંધ કરીએ છીએ.")
                               break
               finally:
-                  if pages:
-                      safe_screenshot(pages[0], "status.png")
+                  target_pg = frames[0][1].page if frames else (pages[-1] if pages else None)
+                  safe_screenshot(target_pg, "status.png")
                   try:
                       browser.close()
                   except Exception:
@@ -386,7 +439,7 @@ jobs:
         env:
           SRV_URL: ${{ secrets.SRV_URL }}
           SRV_KEY: ${{ secrets.SRV_KEY }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python3 -u runner.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 -u runner.py
 
       - name: Upload Screenshots
         if: always()
